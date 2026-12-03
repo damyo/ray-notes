@@ -3,12 +3,13 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
+import { anchoredWindowBounds, draggedWindowBounds } from "../src/window.ts";
 
 const source = ts.createSourceFile("main.ts",
   readFileSync(new URL("../src/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.ES2022, true);
 const declaration = source.statements.find(statement => ts.isClassDeclaration(statement)
   && statement.name?.text === "RayNotesPlugin") as ts.ClassDeclaration;
-const names = ["showWindow", "configureNativePopout", "syncWindowControls", "toggleAlwaysOnTop", "toggleWorkspacePin", "showPinnedWindow"];
+const names = ["showWindow", "configureNativePopout", "syncWindowControls", "toggleAlwaysOnTop", "toggleWorkspacePin", "showPinnedWindow", "toggleMinimalMode"];
 const methods = declaration.members.filter(member => ts.isMethodDeclaration(member)
   && names.includes(member.name.getText(source))).map(member => member.getText(source));
 assert.equal(methods.length, names.length);
@@ -53,6 +54,7 @@ function setup(mac = true) {
     leaf: { getViewState: () => ({ state: { mode: "source" } }) }
   };
   const Subject = runInNewContext(script, { IS_MACOS: mac, MIN_WINDOW_WIDTH: 396, MarkdownView: class {},
+    anchoredWindowBounds, draggedWindowBounds, window: win,
     console: { warn() { calls.push("warn"); } } });
   const plugin = new Subject();
   const snapshots: boolean[] = [];
@@ -222,4 +224,76 @@ test("macOS workspace controls remain inactive on other platforms", async () => 
   const { plugin, context, calls } = setup(false);
   await plugin.toggleWorkspacePin(context);
   assert.deepEqual(calls, []);
+});
+
+function minimalWindow(mac = true) {
+  const fixture = setup(mac);
+  const { plugin, context, native, calls, timers } = fixture;
+  const classes = new Set<string>();
+  const preview = new EventTarget();
+  Object.assign(preview, {
+    createDiv() {}, setAttribute() {}, setPointerCapture() {}, remove() {}
+  });
+  Object.assign(context.popout, { doc: {
+    activeElement: null,
+    body: {
+      hasClass: (name: string) => classes.has(name),
+      addClass: (name: string) => classes.add(name),
+      removeClass: (name: string) => classes.delete(name),
+      createDiv: () => preview
+    }
+  } });
+  let bounds = { x: 100, y: 100, width: 600, height: 500 };
+  let focusable = true;
+  Object.assign(native, {
+    getBounds: () => bounds,
+    setBounds(value: Partial<typeof bounds>) { bounds = { ...bounds, ...value }; calls.push("bounds"); },
+    setFocusable(value: boolean) { focusable = value; },
+    setOpacity() {}, setResizable() {}, setMinimumSize() {}, blur() {}
+  });
+  Object.assign(plugin, {
+    closeFloatingUi() {}, closeActiveLayer() {}, updateMinimalPreview() {}
+  });
+  const flush = () => {
+    while (timers.length) timers.shift()!.callback();
+  };
+  const send = (type: string, x = 10, y = 10) => preview.dispatchEvent(Object.assign(new Event(type), {
+    button: 0, pointerId: 1, screenX: x, screenY: y
+  }));
+  return { ...fixture, flush, send, bounds: () => bounds, focusable: () => focusable };
+}
+
+test("macOS minimal windows remain focusable while dragging and still restore on click", () => {
+  const { plugin, context, calls, flush, send, bounds, focusable } = minimalWindow();
+  plugin.toggleMinimalMode(context);
+  flush();
+  assert.equal(focusable(), true, "rejecting focus can activate the main window on another Space");
+  const initial = bounds();
+  calls.length = 0;
+  send("pointerdown");
+  send("pointermove", 40, 30);
+  send("pointerup", 40, 30);
+  send("click", 40, 30);
+  flush();
+  assert.deepEqual(bounds(), { ...initial, x: initial.x + 30, y: initial.y + 20 });
+  assert.deepEqual(calls, ["bounds"], "dragging must not focus, reshow, or restore the window");
+
+  send("pointerdown");
+  send("pointerup");
+  send("click");
+  flush();
+  assert.equal(bounds().width, 600);
+  assert.equal(bounds().height, 500);
+  assert.equal(focusable(), true);
+  assert.deepEqual(calls, ["bounds", "bounds", "focus"]);
+});
+
+test("minimal windows retain their non-macOS focus policy", () => {
+  const { plugin, context, flush, send, focusable } = minimalWindow(false);
+  plugin.toggleMinimalMode(context);
+  flush();
+  assert.equal(focusable(), false);
+  send("click");
+  flush();
+  assert.equal(focusable(), true);
 });

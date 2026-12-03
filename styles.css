@@ -350,11 +350,27 @@ body.ray-notes-window.ray-notes-raycast-style .workspace
   scroll-padding-block: var(--ray-notes-topbar-height) var(--ray-notes-content-bottom-space);
 }
 
-/* Obsidian's scroll-past-end extension sets an inline bottom padding. */
+/* Obsidian writes some editor geometry as inline styles: CodeMirror's
+   scroll-past-end padding on .cm-content and the hanging-indent measurer's
+   padding/text-indent on quote lines. Declarations held by a paused animation
+   outrank inline styles without !important, and still read the variables. */
+@keyframes ray-notes-content-bottom-space {
+  from, to {
+    padding-bottom: var(--ray-notes-content-bottom-space);
+  }
+}
+
+@keyframes ray-notes-quote-indent {
+  from, to {
+    padding-inline-start: var(--ray-notes-quote-padding);
+    text-indent: var(--ray-notes-quote-indent);
+  }
+}
+
 body.ray-notes-window .workspace
   .markdown-source-view.mod-cm6 > .cm-editor > .cm-scroller
   > .cm-sizer > .cm-contentContainer > .cm-content {
-  padding-bottom: var(--ray-notes-content-bottom-space) !important;
+  animation: ray-notes-content-bottom-space 1s linear 0s 1 normal both paused;
 }
 
 body.ray-notes-window .workspace-leaf-content .document-search-container {
@@ -451,8 +467,7 @@ body.ray-notes-window.ray-notes-raycast-style
 body.ray-notes-window .markdown-reading-view
   .markdown-preview-view .markdown-preview-sizer {
   min-height: 0;
-  /* Obsidian adds half a viewport here as an inline scroll-past-end spacer. */
-  padding-bottom: 0 !important;
+  /* Obsidian's inline scroll-past-end spacer is disabled on the renderer in main.ts. */
 }
 
 body.ray-notes-window.ray-notes-raycast-style :is(
@@ -607,8 +622,6 @@ body.ray-notes-window.ray-notes-raycast-style .markdown-preview-view :not(pre) >
   border-radius: var(--ray-inline-code-radius);
   color: var(--ray-notes-code-text);
   background: var(--ray-notes-inline-code-surface);
-  box-decoration-break: clone;
-  -webkit-box-decoration-break: clone;
   font-family: var(--ray-code-font);
   font-size: var(--ray-inline-code-size);
   font-weight: var(--ray-code-weight);
@@ -635,6 +648,8 @@ body.ray-notes-window.ray-notes-raycast-style
   :is(.markdown-source-view, .markdown-preview-view) .callout {
   --callout-background-alpha: var(--ray-notes-callout-background-alpha);
   --callout-border-opacity: var(--ray-notes-callout-border-alpha);
+  --callout-title-size: var(--ray-body-size);
+  font-size: var(--ray-body-size);
   padding: 8px 8px 8px 10px;
   border: 1px solid color-mix(
     in srgb,
@@ -842,6 +857,8 @@ body.ray-notes-window.ray-notes-raycast-style .workspace
 body.ray-notes-window.ray-notes-raycast-style
   .markdown-source-view.mod-cm6 .cm-line.HyperMD-task-line[data-task="x" i],
 body.ray-notes-window.ray-notes-raycast-style
+  .markdown-source-view.mod-cm6 .cm-line.ray-notes-task-completed,
+body.ray-notes-window.ray-notes-raycast-style
   .markdown-preview-view .task-list-item[data-task="x" i] {
   color: var(--text-muted);
   text-decoration: none;
@@ -854,10 +871,46 @@ body.ray-notes-window.ray-notes-raycast-style
 
 body.ray-notes-window.ray-notes-raycast-style
   .markdown-source-view.mod-cm6 .cm-line.ray-notes-list-continuation:not(.ray-notes-quote-depth) {
+  --ray-notes-list-line-shift: -7.5px;
+  position: relative;
   padding-block: 0;
   /* Move the whole line while preserving its native hanging indent and end edge. */
   inset-inline-start: calc(var(--ray-notes-list-line-shift) + var(--ray-notes-list-continuation-offset, 0px));
   width: calc(100% - var(--ray-notes-list-line-shift) - var(--ray-notes-list-continuation-offset, 0px));
+}
+
+body.ray-notes-window.ray-notes-raycast-style
+  .markdown-source-view.mod-cm6 .ray-notes-list-continuation:not(.ray-notes-quote-depth)
+  .cm-indent-spacing::before {
+  /* Obsidian emits spacing instead of a guide for fewer than four spaces.
+     These spans are absent when its indentation guides setting is disabled. */
+  content: "\200B";
+  display: block;
+  width: 1px;
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-inline-end: var(--indentation-guide-width) solid var(--indentation-guide-color);
+  color: transparent;
+}
+
+body.ray-notes-window.ray-notes-raycast-style
+  .markdown-source-view.mod-cm6 .ray-notes-list-continuation:not(.ray-notes-quote-depth)
+  .cm-indent ~ .cm-indent-spacing::before {
+  /* A complete indentation segment already supplies this line's guide. */
+  content: none;
+}
+
+body.ray-notes-window.ray-notes-raycast-style
+  .markdown-source-view.mod-cm6 .ray-notes-list-continuation
+  :is(.cm-indent, .cm-indent-spacing)::before {
+  margin-inline-start: calc(var(--indentation-guide-source-indent) - var(--ray-notes-list-continuation-offset, 0px));
+}
+
+body.ray-notes-window.ray-notes-raycast-style
+  .markdown-source-view.mod-cm6.is-live-preview .ray-notes-list-continuation
+  :is(.cm-indent, .cm-indent-spacing)::before {
+  margin-inline-start: calc(var(--indentation-guide-editing-indent) - var(--ray-notes-list-continuation-offset, 0px));
 }
 
 body.ray-notes-window.ray-notes-raycast-style .workspace
@@ -955,8 +1008,64 @@ body.ray-notes-window.ray-notes-raycast-style .markdown-preview-view > :first-ch
 }
 
 body.ray-notes-window.ray-notes-raycast-style .markdown-source-view.mod-cm6 .cm-line.HyperMD-header {
-  padding-top: calc(var(--ray-heading-spacing-before) * 0.7);
+  padding-top: var(--ray-heading-spacing-before);
   padding-bottom: var(--ray-heading-spacing-after);
+}
+
+/* Obsidian also pads the first line under a heading with var(--p-spacing-empty),
+   which made the gap below a heading wider than the gap above it. The heading's
+   own bottom spacing is the only separation; the next line keeps its native top
+   spacing, so a quote's rule also stays the same height as after a blank line. */
+body.ray-notes-window.ray-notes-raycast-style
+  .markdown-source-view.mod-cm6 .cm-line.HyperMD-header + .cm-line:not(.HyperMD-header) {
+  --p-spacing-empty: 0px;
+}
+
+body.ray-notes-window.ray-notes-raycast-style
+  .markdown-source-view.mod-cm6 .cm-line.HyperMD-header + .cm-line.HyperMD-list-line {
+  padding-top: var(--ray-list-item-spacing);
+}
+
+/* A blank line under a heading takes over the heading's bottom spacing, so the
+   gap below a heading is the same with or without that blank line. */
+body.ray-notes-window.ray-notes-raycast-style
+  .markdown-source-view.mod-cm6 .cm-line.HyperMD-header:has(+ .cm-line.ray-notes-blank-line) {
+  padding-bottom: 0;
+}
+
+body.ray-notes-window.ray-notes-raycast-style
+  .markdown-source-view.mod-cm6 .cm-line.HyperMD-header + .cm-line.ray-notes-blank-line {
+  line-height: var(--ray-heading-spacing-after);
+}
+
+body.ray-notes-window.ray-notes-raycast-style
+  .markdown-source-view.mod-cm6 .cm-line.HyperMD-header-1 + .cm-line.ray-notes-blank-line {
+  font-size: var(--h1-size);
+}
+
+body.ray-notes-window.ray-notes-raycast-style
+  .markdown-source-view.mod-cm6 .cm-line.HyperMD-header-2 + .cm-line.ray-notes-blank-line {
+  font-size: var(--h2-size);
+}
+
+body.ray-notes-window.ray-notes-raycast-style
+  .markdown-source-view.mod-cm6 .cm-line.HyperMD-header-3 + .cm-line.ray-notes-blank-line {
+  font-size: var(--h3-size);
+}
+
+body.ray-notes-window.ray-notes-raycast-style
+  .markdown-source-view.mod-cm6 .cm-line.HyperMD-header-4 + .cm-line.ray-notes-blank-line {
+  font-size: var(--h4-size);
+}
+
+body.ray-notes-window.ray-notes-raycast-style
+  .markdown-source-view.mod-cm6 .cm-line.HyperMD-header-5 + .cm-line.ray-notes-blank-line {
+  font-size: var(--h5-size);
+}
+
+body.ray-notes-window.ray-notes-raycast-style
+  .markdown-source-view.mod-cm6 .cm-line.HyperMD-header-6 + .cm-line.ray-notes-blank-line {
+  font-size: var(--h6-size);
 }
 
 body.ray-notes-window.ray-notes-raycast-style
@@ -968,7 +1077,8 @@ body.ray-notes-window.ray-notes-raycast-style .markdown-source-view.mod-cm6 .cm-
   padding-block: calc(var(--ray-hr-spacing) / 2);
 }
 
-/* Quote states only change variables; the inline-style override stays in one rule. */
+/* Quote states only change variables. Obsidian writes its hanging indent inline,
+   so ray-notes-quote-indent applies these two variables above that inline style. */
 body.ray-notes-window.ray-notes-raycast-style .markdown-source-view.mod-cm6 {
   --ray-notes-quote-padding: calc(14.5px + var(--ray-blockquote-text-inset));
   --ray-notes-quote-indent: -10.5px;
@@ -981,8 +1091,7 @@ body.ray-notes-window.ray-notes-raycast-style .workspace
   inset-inline-start: -7.5px;
   width: calc(100% + 7.5px);
   margin-inline-start: 0;
-  padding-inline-start: var(--ray-notes-quote-padding) !important;
-  text-indent: var(--ray-notes-quote-indent) !important;
+  animation: ray-notes-quote-indent 1s linear 0s 1 normal both paused;
   color: var(--text-normal);
   border-block-width: 0;
   background: transparent;
@@ -1045,13 +1154,30 @@ body.ray-notes-window.ray-notes-raycast-style
   overflow: hidden;
 }
 
-/* Obsidian uses a different indentation span after the first quote paragraph. */
+/* The line shift already places a quote under its list item, so the item's
+   indentation before an indented marker must not widen the rule-to-text gap.
+   The indentation leaves the flow and sits just left of the marker, so the
+   caret stays visible while it moves through those spaces. Obsidian
+   wraps that indentation in a different span after the first quote line. */
 body.ray-notes-window.ray-notes-raycast-style
   .markdown-source-view.mod-cm6.is-live-preview
-  .cm-line.ray-notes-quote-after-list > .cm-hmd-indent-in-quote {
-  display: inline-block;
-  width: calc(var(--ray-notes-quote-list-indent) + 0.56em);
+  .cm-line.ray-notes-quote-after-list > :is(.cm-hmd-list-indent, .cm-hmd-indent-in-quote) {
+  position: absolute;
   white-space: pre;
+  transform: translateX(calc(-100% - 10px));
+}
+
+body.ray-notes-window.ray-notes-raycast-style
+  .markdown-source-view.mod-cm6.is-live-preview
+  .cm-line.ray-notes-quote-after-list > :is(.cm-hmd-list-indent, .cm-hmd-indent-in-quote)
+  :is(.cm-indent, .cm-indent-spacing)::before {
+  content: none;
+}
+
+/* A list line's bottom spacing would stretch the quote rule below the text. */
+body.ray-notes-window.ray-notes-raycast-style
+  .markdown-source-view.mod-cm6 .cm-line.ray-notes-quote-after-list {
+  padding-bottom: 0;
 }
 
 body.ray-notes-window.ray-notes-raycast-style
@@ -1088,10 +1214,28 @@ body.ray-notes-window.ray-notes-raycast-style
   .markdown-source-view.mod-cm6.is-live-preview
   .cm-line.ray-notes-quote-depth:not(.cm-active)
   .cm-formatting-quote {
+  /* Keep the hidden marker as tall as the line. CodeMirror moves the caret
+     vertically by checking where a line starts; a zero-size marker reported a
+     point on the baseline, so moving up skipped the line above. */
   display: inline-block;
   width: 0;
   overflow: hidden;
-  font-size: 0;
+  white-space: nowrap;
+  vertical-align: top;
+}
+
+/* Obsidian wraps a callout header's whole "> [!type]" in the quote formatting
+   span, so hiding that span collapsed the line whenever the caret left it.
+   Keep the header readable and in the same place on and off the active line. */
+body.ray-notes-window.ray-notes-raycast-style
+  .markdown-source-view.mod-cm6.is-live-preview
+  .cm-line.ray-notes-quote-depth.HyperMD-quote.HyperMD-callout .cm-formatting-quote.cm-hmd-callout {
+  display: inline;
+  width: auto;
+  overflow: visible;
+  font-size: inherit;
+  margin-inline-start: -10px;
+  transform: none;
 }
 
 /* User-tunable note format: quote marker axis. */
@@ -1197,7 +1341,8 @@ body.ray-notes-window.ray-notes-raycast-style
     .markdown-source-view.mod-cm6 .cm-url,
     .markdown-source-view.mod-cm6 .cm-link .cm-underline
   ) {
-  text-decoration: underline 1px;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
   text-underline-offset: 2px;
 }
 
@@ -1804,10 +1949,6 @@ body.ray-notes-window .ray-notes-toolbar-menu-dense .ray-notes-menu-row {
 
 .ray-notes-shortcut-status.is-error {
   color: var(--text-error);
-}
-
-.ray-notes-custom-font-size-setting[hidden] {
-  display: none !important;
 }
 
 .ray-notes-support-banner {

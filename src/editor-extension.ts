@@ -1,4 +1,4 @@
-import { RangeSetBuilder, StateEffect, StateField, type EditorState } from "@codemirror/state";
+import { EditorSelection, Prec, RangeSetBuilder, StateEffect, StateField, type EditorState } from "@codemirror/state";
 import { Decoration, Direction, EditorView, ViewPlugin, type DecorationSet, type ViewUpdate } from "@codemirror/view";
 
 const listMarker = /^(\s*)([-+*]|\d+[.)])(\s+)(?:\[[^\r\n]\](\s+))?/;
@@ -10,10 +10,24 @@ function indentColumns(value: string): number {
 
 export function editorDecorations(state: EditorState): DecorationSet {
   const builder = new RangeSetBuilder<Decoration>();
-  let activeList: { contentIndent: number; nesting: number; contentFrom: number } | null = null;
+  let activeList: { contentIndent: number; nesting: number; contentFrom: number; completed: boolean } | null = null;
   let continuedQuote: { depth: number; afterList: boolean; listIndent: number } | null = null;
+  let afterBlank = false;
+  let fence: string | null = null;
   for (let number = 1; number <= state.doc.lines; number += 1) {
     const line = state.doc.line(number);
+    const codeFence = line.text.match(/^[\t ]*(`{3,}|~{3,})(.*)$/);
+    if (fence) {
+      if (codeFence && codeFence[1][0] === fence[0]
+        && codeFence[1].length >= fence.length && !codeFence[2].trim()) fence = null;
+      continue;
+    }
+    if (codeFence && !(codeFence[1][0] === "`" && codeFence[2].includes("`"))) {
+      fence = codeFence[1];
+      continuedQuote = null;
+      afterBlank = true;
+      continue;
+    }
     const marker = line.text.match(listMarker);
     const quote = line.text.match(quotePrefix);
     const startsBlock = /^ {0,3}(?:#{1,6}(?:\s|$)|`{3,}|~{3,}|(?:[-*_]\s*){3,}$)/.test(line.text);
@@ -21,9 +35,13 @@ export function editorDecorations(state: EditorState): DecorationSet {
       && line.text.trim() !== "" && !marker && !startsBlock;
 
     if (quote) {
+      // Like Obsidian's reader, an unindented quote stays in the item only as a lazy
+      // continuation; after a blank line it needs the item's content indentation.
+      const insideList = activeList !== null
+        && (!afterBlank || indentColumns(quote[1]) >= activeList.contentIndent);
       continuedQuote = {
         depth: (quote[2].match(/>/g) ?? []).length,
-        afterList: activeList !== null,
+        afterList: insideList,
         listIndent: activeList ? Math.ceil(activeList.nesting / 4) : 0
       };
     } else if (!lazyQuote) {
@@ -35,8 +53,9 @@ export function editorDecorations(state: EditorState): DecorationSet {
       const offset = (depth - 1) * 14.5;
       const activeOffset = 0;
       const markerOffset = (depth - 1) * 9;
+      // Inside a list the leading indentation is collapsed by CSS, not drawn as spaces.
       const whitespaceOffset = quote
-        ? indentColumns(quote[0].replace(/>/g, "")) * 3.5
+        ? indentColumns((continuedQuote.afterList ? quote[2] : quote[0]).replace(/>/g, "")) * 3.5
         : 0;
       builder.add(line.from, line.from, Decoration.line({
         attributes: {
@@ -55,33 +74,36 @@ export function editorDecorations(state: EditorState): DecorationSet {
     }
 
     if (marker) {
-      const task = marker[4] !== undefined;
       const nesting = indentColumns(marker[1]);
       activeList = {
-        contentIndent: nesting + marker[2].length + indentColumns(marker[3])
-          + (task ? 3 + indentColumns(marker[4]) : 0),
+        // A task's checkbox is content, not part of Markdown's list indentation.
+        contentIndent: nesting + marker[2].length + indentColumns(marker[3]),
         nesting,
-        contentFrom: line.from + marker[0].length
+        contentFrom: line.from + marker[0].length,
+        completed: marker[4] !== undefined && /\[[xX]\]/.test(marker[0])
       };
-    } else if (line.text.trim() === "") {
-      activeList = null;
+      afterBlank = false;
+    } else {
+      const blank = line.text.trim() === "";
       if (line.text === "") {
         builder.add(line.from, line.from, Decoration.line({
           attributes: { class: "ray-notes-blank-line" }
         }));
       }
-    } else if (activeList) {
       const leading = indentColumns(line.text.match(/^\s*/)?.[0] ?? "");
-      if (leading < activeList.contentIndent) {
+      if (!blank && activeList && leading < activeList.contentIndent) {
         activeList = null;
-      } else {
+      } else if (activeList && (!blank || leading >= activeList.contentIndent)
+        && (!afterBlank || blank || leading < activeList.contentIndent + 4)) {
         builder.add(line.from, line.from, Decoration.line({
           attributes: {
-            class: "ray-notes-list-continuation",
+            class: `ray-notes-list-continuation${activeList.completed ? " ray-notes-task-completed" : ""}`,
             "data-ray-notes-list-content-from": String(activeList.contentFrom)
           }
         }));
       }
+      // Blank lines may separate paragraphs in the same item. Keep intentional code intact.
+      afterBlank = blank || (afterBlank && !!activeList && leading >= activeList.contentIndent + 4);
     }
 
     if (quote && continuedQuote?.afterList) {
@@ -102,6 +124,69 @@ export const rayNotesEditorDecorationsExtension = StateField.define<DecorationSe
   },
   provide: (field) => EditorView.decorations.from(field)
 });
+
+export function insertListLineBreak(view: EditorView): boolean {
+  return insertListBreak(view, "line");
+}
+
+export function insertNextListItem(view: EditorView): boolean {
+  return insertListBreak(view, "item");
+}
+
+function insertListBreak(view: EditorView, kind: "line" | "item"): boolean {
+  if (!view.dom.ownerDocument.body.matches(".ray-notes-window") || view.composing) return false;
+  const { state } = view;
+  if (state.readOnly || state.selection.ranges.length !== 1 || !state.selection.main.empty) return false;
+  if (kind === "item" && Array.from(view.dom.ownerDocument.querySelectorAll<HTMLElement>(
+    ".suggestion-container, .suggestion-popover"
+  )).some(element => element.getClientRects().length > 0)) return false;
+  const { from } = state.selection.main;
+  const line = state.doc.lineAt(from);
+  const element = view.domAtPos(from).node;
+  const parent = element.nodeType === 1 ? element as Element : element.parentElement;
+  if (parent?.closest(".HyperMD-codeblock, .HyperMD-quote")) return false;
+  let marker = line.text.match(listMarker);
+  if (marker && !parent?.closest(".HyperMD-list-line")) return false;
+  if (kind === "item" && marker) {
+    // Handle empty items here too: native list state may lag behind an inserted marker.
+    if (from < line.from + marker[0].length
+      || !/^(?:\[[^\r\n]\])?\s*$/.test(line.text.slice(marker[0].length))) return false;
+    view.dispatch({
+      changes: { from: line.from, to: line.to, insert: "" },
+      selection: EditorSelection.cursor(line.from),
+      scrollIntoView: true,
+      userEvent: "input.type"
+    });
+    return true;
+  }
+  // A blank plain paragraph after exiting must not inherit the previous item's marker.
+  if (kind === "item" && !line.text) return false;
+  if (!marker) {
+    state.field(rayNotesEditorDecorationsExtension).between(line.from, line.from, (_from, _to, value) => {
+      const { attributes } = value.spec as { attributes?: Record<string, string> };
+      const contentFrom = attributes?.["data-ray-notes-list-content-from"];
+      if (contentFrom !== undefined) marker = state.doc.lineAt(Number(contentFrom)).text.match(listMarker);
+    });
+  }
+  if (!marker || from < line.from + (line.text.match(/^\s*/)?.[0].length ?? 0)
+    || (line.text.match(listMarker) && from < line.from + marker[0].length)) return false;
+  let prefix = marker[1] + " ".repeat(marker[2].length + indentColumns(marker[3]));
+  if (kind === "item") {
+    const ordered = marker[2].match(/^(\d+)([.)])$/);
+    const nextMarker = ordered ? `${Number(ordered[1]) + 1}${ordered[2]}` : marker[2];
+    prefix = marker[1] + nextMarker + marker[3] + (marker[4] !== undefined ? `[ ]${marker[4]}` : "");
+  }
+  const emptyContinuation = kind === "item" && !line.text.trim();
+  const replaceFrom = emptyContinuation ? line.from : from;
+  const text = `${emptyContinuation ? "" : "\n"}${prefix}`;
+  view.dispatch({
+    changes: { from: replaceFrom, to: emptyContinuation ? line.to : from, insert: text },
+    selection: EditorSelection.cursor(replaceFrom + text.length),
+    scrollIntoView: true,
+    userEvent: "input.type"
+  });
+  return true;
+}
 
 type ListAlignmentChange = { from: number; offset: number | undefined };
 const listAlignmentEffect = StateEffect.define<ListAlignmentChange[]>();
@@ -133,20 +218,79 @@ export class ListContinuationAlignment {
   private characterWidth = 0;
   private destroyed = false;
   private readonly view: EditorView;
+  private observedDocument: Document | null = null;
+  private layoutObserver: MutationObserver | null = null;
+
+  private readonly refreshLayout = (): void => {
+    if (this.destroyed) return;
+    this.widths.clear();
+    this.schedule();
+  };
 
   constructor(view: EditorView) {
     this.view = view;
-    this.schedule();
+    this.observeLayout();
   }
 
   update(update: ViewUpdate): void {
+    this.observeLayout();
     if (update.docChanged || this.characterWidth !== this.view.defaultCharacterWidth) this.widths.clear();
     if (update.docChanged || update.viewportChanged || update.geometryChanged
-      || update.selectionSet || update.focusChanged) this.schedule();
+      || update.selectionSet || update.focusChanged || update.transactions?.some(transaction => transaction.reconfigured)) {
+      this.schedule();
+    }
   }
 
   destroy(): void {
     this.destroyed = true;
+    this.stopObservingLayout();
+  }
+
+  private stopObservingLayout(): void {
+    this.layoutObserver?.disconnect();
+    this.layoutObserver = null;
+    this.observedDocument?.removeEventListener("load", this.refreshLayout, true);
+    this.observedDocument?.fonts?.removeEventListener("loadingdone", this.refreshLayout);
+    this.observedDocument = null;
+  }
+
+  private observeLayout(): void {
+    const doc = this.view.dom.ownerDocument;
+    if (doc === this.observedDocument) return;
+    this.stopObservingLayout();
+    this.observedDocument = doc;
+    const Observer = doc.defaultView?.MutationObserver;
+    if (Observer) {
+      this.layoutObserver = new Observer(records => {
+        if (this.destroyed || this.observedDocument !== doc) return;
+        const layoutClasses = (value: string | null): string => (value ?? "").split(/\s+/)
+          .filter(name => /^(ray-notes-(window|raycast-style|custom-font-size|minimal)|theme-(dark|light))$/.test(name))
+          .sort().join(" ");
+        const appearanceChanged = records.some(record => record.target === doc.body
+          && layoutClasses(record.oldValue) !== layoutClasses(doc.body.className));
+        if (!appearanceChanged && !doc.body.matches(".ray-notes-window.ray-notes-raycast-style")) return;
+        // Applying our own line offset must not start another measurement cycle.
+        const withoutOffset = (style: string | null): string => (style ?? "")
+          .replace(/--ray-notes-list-continuation-offset\s*:[^;]*;?/g, "").trim();
+        if (appearanceChanged) this.refreshLayout();
+        else if (records.some(record => record.target !== doc.body && (record.attributeName !== "style"
+          || withoutOffset(record.oldValue) !== withoutOffset((record.target as Element).getAttribute("style"))))) {
+          this.schedule();
+        }
+      });
+      // Popout styling and native list indentation can arrive after the editor's first measurement.
+      this.layoutObserver.observe(doc.body, { attributes: true, attributeFilter: ["class"], attributeOldValue: true });
+      this.layoutObserver.observe(this.view.contentDOM, {
+        attributes: true, attributeFilter: ["class", "style"], attributeOldValue: true,
+        childList: true, subtree: true
+      });
+    }
+    doc.addEventListener("load", this.refreshLayout, true);
+    doc.fonts?.addEventListener("loadingdone", this.refreshLayout);
+    void doc.fonts?.ready.then(() => {
+      if (!this.destroyed && this.observedDocument === doc) this.refreshLayout();
+    });
+    this.refreshLayout();
   }
 
   private schedule(): void {
@@ -172,6 +316,7 @@ export class ListContinuationAlignment {
     const caret = view.coordsAtPos(contentFrom, 1);
     if (!caret) return undefined;
     const bounds = element.getBoundingClientRect();
+    if (bounds.right <= bounds.left || !view.scaleX) return undefined;
     const width = (view.textDirectionAt(contentFrom) === Direction.RTL
       ? bounds.right - caret.right : caret.left - bounds.left) / view.scaleX;
     return Number.isFinite(width) && width >= 0 ? width : undefined;
@@ -181,7 +326,9 @@ export class ListContinuationAlignment {
     const { view } = this;
     if (!view.dom.ownerDocument.body.matches(".ray-notes-window.ray-notes-raycast-style")) return [];
     this.characterWidth = view.defaultCharacterWidth;
-    const lines = Array.from(view.contentDOM.querySelectorAll<HTMLElement>(":scope > .cm-line.HyperMD-list-line"));
+    const lines = Array.from(view.contentDOM.querySelectorAll<HTMLElement>(
+      ":scope > .cm-line.HyperMD-list-line, :scope > .cm-line.ray-notes-list-continuation"
+    ));
     const elements = new Map<number, HTMLElement>();
     for (const element of lines) elements.set(view.state.doc.lineAt(view.posAtDOM(element)).from, element);
     for (const [from, element] of elements) {
@@ -209,5 +356,13 @@ export const rayNotesEditorExtension = [
   rayNotesEditorDecorationsExtension,
   listAlignmentOffsets,
   ViewPlugin.fromClass(ListContinuationAlignment),
+  Prec.highest(EditorView.domEventHandlers({
+    keydown(event, view) {
+      if (event.key !== "Enter" || event.metaKey || event.ctrlKey || event.altKey
+        || event.isComposing || (event as unknown as { keyCode?: number }).keyCode === 229
+        || event.defaultPrevented) return false;
+      return event.shiftKey ? insertListLineBreak(view) : insertNextListItem(view);
+    }
+  })),
   EditorView.scrollMargins.of(() => ({ top: 60, bottom: 70 }))
 ];

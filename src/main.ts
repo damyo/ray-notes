@@ -5,6 +5,7 @@ import {
   FuzzyMatch,
   FuzzySuggestModal,
   MarkdownView,
+  Modal,
   Notice,
   Plugin,
   PluginSettingTab,
@@ -28,7 +29,6 @@ import {
   imeFocusDelay,
   isImeInteractionPending,
   linePrefixEdit,
-  matchesAllSearchTerms,
   restoreUnexpectedTaskPrefix,
   toggleWrapEdit
 } from "./editor";
@@ -105,6 +105,11 @@ type ElectronGlobalShortcut = {
   register(accelerator: string, callback: () => void): boolean;
   unregister(accelerator: string): void;
   isRegistered?(accelerator: string): boolean;
+};
+
+type ReadingRenderer = {
+  addBottomPadding?: boolean;
+  onResize?(): void;
 };
 
 type ElectronWindow = {
@@ -311,6 +316,54 @@ function isImeProcessKey(event: KeyboardEvent): boolean {
   return (event as unknown as { keyCode: number }).keyCode === 229;
 }
 
+// Native `window.confirm()` opens a macOS sheet that stays on the Space where the popout
+// was created, so macOS switches Spaces to show it. This in-window modal never does.
+class ConfirmDeleteModal extends Modal {
+  private confirmed = false;
+  private settled = false;
+  private readonly handleKeyDown = (event: KeyboardEvent): void => {
+    if (event.isComposing || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+    if (event.key !== "Escape" && event.key !== "Enter") return;
+    event.preventDefault();
+    event.stopPropagation();
+    this.finish(event.key === "Enter");
+  };
+
+  constructor(
+    app: App,
+    private readonly name: string,
+    private readonly resolve: (confirmed: boolean) => void
+  ) {
+    super(app);
+  }
+
+  onOpen(): void {
+    this.modalEl.addClass("ray-notes-confirm-modal");
+    this.setTitle(`Delete “${this.name}”?`);
+    const buttons = this.contentEl.createDiv("modal-button-container");
+    const cancel = buttons.createEl("button", { text: "Cancel" });
+    const remove = buttons.createEl("button", { cls: "mod-warning", text: "Delete" });
+    cancel.addEventListener("click", () => this.finish(false));
+    remove.addEventListener("click", () => this.finish(true));
+    this.containerEl.addEventListener("keydown", this.handleKeyDown, true);
+    remove.focus();
+  }
+
+  onClose(): void {
+    this.containerEl.removeEventListener("keydown", this.handleKeyDown, true);
+    this.contentEl.empty();
+    if (this.settled) return;
+    this.settled = true;
+    this.resolve(this.confirmed);
+  }
+
+  private finish(confirmed: boolean): void {
+    if (this.settled) return;
+    this.confirmed = confirmed;
+    this.close();
+  }
+}
+
 class ActionPanel extends FuzzySuggestModal<ActionItem> {
   private readonly imeGuard: ImeInputGuard;
   private chosen = false;
@@ -433,7 +486,7 @@ class NoteSwitcher extends FuzzySuggestModal<NoteItem> {
   getSuggestions(query: string): FuzzyMatch<NoteItem>[] {
     if (!query.trim()) return super.getSuggestions(query);
     const searches = query.trim().split(/\s+/).map((term) => prepareSimpleSearch(term));
-    return this.items.filter((item) => matchesAllSearchTerms(item.searchText, query)).flatMap((item) => {
+    return this.items.flatMap((item) => {
       const matches = searches.map((search) => search(item.searchText));
       if (matches.some((match) => !match)) return [];
       return [{
@@ -479,7 +532,9 @@ class NoteSwitcher extends FuzzySuggestModal<NoteItem> {
     });
     setIcon(trash, "trash-2");
     this.bindRowAction(trash, async () => {
-      if (!await this.remove(item.file)) return;
+      const removed = await this.remove(item.file);
+      this.inputEl.focus();
+      if (!removed) return;
       const index = this.items.indexOf(item);
       if (index >= 0) this.items.splice(index, 1);
       if (!this.items.length) this.close();
@@ -569,6 +624,7 @@ export default class RayNotesPlugin extends Plugin {
   settings: RayNotesSettings = { ...DEFAULT_SETTINGS };
   private readonly windows = new Set<RayNotesWindowContext>();
   private activeWindow: RayNotesWindowContext | null = null;
+  private pendingDeleteConfirmation = false;
   private mainWindow: ElectronWindow | null = null;
   private electronApp: ElectronApp | null = null;
   private globalShortcut: ElectronGlobalShortcut | null = null;
@@ -578,14 +634,53 @@ export default class RayNotesPlugin extends Plugin {
   private redirectingFile = false;
   private mainWindowClosing = false;
   private settingsSave = Promise.resolve();
+  // Set when data.json exists but cannot be read, so defaults never overwrite it.
+  private settingsUnreadable = false;
   private readonly movingIntoFolder = new Set<string>();
   private lastWorkspaceRayNote = "";
 
   saveSettings(): Promise<void> {
+    if (this.settingsUnreadable) return this.settingsSave;
     const snapshot = structuredClone(this.settings);
-    const write = (): Promise<void> => this.saveData(snapshot);
+    // data.json is rewritten in place. If Obsidian reloads mid-write it can be left
+    // empty, so a second copy is written only after the primary write finished.
+    const write = async (): Promise<void> => {
+      await this.saveData(snapshot);
+      await this.app.vault.adapter.write(this.settingsBackupPath, JSON.stringify(snapshot));
+    };
     this.settingsSave = this.settingsSave.then(write, write);
     return this.settingsSave;
+  }
+
+  private get settingsBackupPath(): string {
+    return normalizePath(`${this.manifest.dir ?? ""}/data.backup.json`);
+  }
+
+  // `loadData()` returns null when data.json is missing and undefined when it
+  // exists but cannot be read (for example, emptied by an interrupted write).
+  private async readStoredSettings(): Promise<Partial<RayNotesSettings> | null> {
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const stored: unknown = await this.loadData();
+      if (stored === null) return null;
+      if (stored && typeof stored === "object") return stored;
+      // Another instance may still be finishing its write during a plugin update.
+      await new Promise((resolve) => window.setTimeout(resolve, 150 * (attempt + 1)));
+    }
+    const adapter = this.app.vault.adapter;
+    try {
+      if (await adapter.exists(this.settingsBackupPath)) {
+        const backup = JSON.parse(await adapter.read(this.settingsBackupPath)) as unknown;
+        if (backup && typeof backup === "object") {
+          console.warn("Ray Notes restored its settings from data.backup.json");
+          return backup;
+        }
+      }
+    } catch (error) {
+      console.warn("Ray Notes could not read data.backup.json", error);
+    }
+    this.settingsUnreadable = true;
+    new Notice("Ray Notes could not read its saved settings. Defaults are used without overwriting them.");
+    return null;
   }
 
   private noteKey(path: string): string {
@@ -684,7 +779,7 @@ export default class RayNotesPlugin extends Plugin {
   };
 
   async onload(): Promise<void> {
-    const stored = (await this.loadData()) as Partial<RayNotesSettings> | null;
+    const stored = await this.readStoredSettings();
     this.settings = Object.assign({}, DEFAULT_SETTINGS, stored);
     this.settings.customFontSize = normalizeCustomFontSize(this.settings.customFontSize);
     if (!Array.isArray(this.settings.pinnedNotes)) this.settings.pinnedNotes = [];
@@ -747,6 +842,9 @@ export default class RayNotesPlugin extends Plugin {
       }
       void this.resumeWindow();
     });
+    this.registerEvent(this.app.workspace.on("layout-change", () => {
+      for (const context of this.windows) this.disableReadingScrollPastEnd(context);
+    }));
     this.registerEvent(
       this.app.workspace.on("file-open", (file) => {
         if (!file || this.redirectingFile) return;
@@ -1782,7 +1880,8 @@ export default class RayNotesPlugin extends Plugin {
         : size);
       win.setTimeout(() => {
         (context.popout.doc.activeElement as HTMLElement | null)?.blur();
-        nativeWindow.setFocusable?.(false);
+        // On macOS, rejecting focus can activate another Obsidian window on a different Space.
+        nativeWindow.setFocusable?.(IS_MACOS);
         nativeWindow.blur();
         nativeWindow.setOpacity?.(1);
         win.setTimeout(() => body.removeClass("ray-notes-mode-transition"), 0);
@@ -2379,6 +2478,8 @@ export default class RayNotesPlugin extends Plugin {
 
   applyAppearance(): void {
     for (const context of this.windows) this.applyAppearanceToWindow(context);
+    // Native hanging indents cache their measurements until Obsidian is told that CSS changed.
+    if (this.windows.size) this.app.workspace.trigger("css-change");
   }
 
   private applyAppearanceToWindow(context: RayNotesWindowContext): void {
@@ -2643,12 +2744,22 @@ export default class RayNotesPlugin extends Plugin {
     return pinned.has(key);
   }
 
+  private confirmDelete(file: TFile): Promise<boolean> {
+    if (this.pendingDeleteConfirmation) return Promise.resolve(false);
+    const confirmation = new Promise<boolean>((resolve) => {
+      new ConfirmDeleteModal(this.app, file.basename, resolve).open();
+    }).finally(() => {
+      this.pendingDeleteConfirmation = false;
+    });
+    this.pendingDeleteConfirmation = true;
+    return confirmation;
+  }
+
   private async deleteNoteFromSwitcher(
     file: TFile,
     context = this.activeWindow
   ): Promise<boolean> {
-    const win = context?.popout.win;
-    if (!win?.confirm(`Delete “${file.basename}”?`)) return false;
+    if (!context || !await this.confirmDelete(file)) return false;
     const deletingCurrent = context?.leaf.view instanceof MarkdownView
       && context.leaf.view.file?.path === file.path;
     await this.app.fileManager.trashFile(file);
@@ -2774,8 +2885,11 @@ export default class RayNotesPlugin extends Plugin {
 
   private async deleteCurrentNote(): Promise<void> {
     const file = this.leaf?.view instanceof MarkdownView ? this.leaf.view.file : null;
-    const win = this.popout?.win;
-    if (!file || !win?.confirm(`Delete “${file.basename}”?`)) return;
+    if (!file || this.pendingDeleteConfirmation) return;
+    if (!await this.confirmDelete(file)) {
+      this.focusEditor();
+      return;
+    }
     const key = this.noteKey(file.path);
     await this.app.fileManager.trashFile(file);
     this.settings.pinnedNotes = this.settings.pinnedNotes.filter((path) => path !== key);
@@ -2845,6 +2959,7 @@ export default class RayNotesPlugin extends Plugin {
   ): Promise<void> {
     if (!context) return;
     await context.leaf.openFile(file, { active: true, state: { mode: "source" } });
+    this.disableReadingScrollPastEnd(context);
     this.hideInlineProperties(context);
     if (context.leaf.view instanceof MarkdownView) {
       this.updateDerivedTitle(context.leaf.view.editor, context);
@@ -2860,6 +2975,17 @@ export default class RayNotesPlugin extends Plugin {
       context.historyIndex = -1;
     }
     await this.saveSettings();
+  }
+
+  // Reading view writes half a viewport of inline bottom padding when this flag is set.
+  // Turning it off at the source avoids overriding that inline style from CSS.
+  private disableReadingScrollPastEnd(context: RayNotesWindowContext): void {
+    const view = context.leaf.view;
+    if (!(view instanceof MarkdownView)) return;
+    const renderer = (view.previewMode as unknown as { renderer?: ReadingRenderer }).renderer;
+    if (!renderer || renderer.addBottomPadding !== true) return;
+    renderer.addBottomPadding = false;
+    renderer.onResize?.();
   }
 
   private async navigate(offset: number, context = this.activeWindow): Promise<void> {
@@ -2945,14 +3071,19 @@ export default class RayNotesPlugin extends Plugin {
     const win = context?.popout.win;
     if (!win || (!context.primary && !includeSecondary)) return;
     const file = context.leaf.view instanceof MarkdownView ? context.leaf.view.file : null;
-    if (file) this.settings.lastFile = this.noteKey(file.path);
-    const bounds = context.minimal ? context.normalBounds : null;
-    this.settings.bounds = bounds ?? {
+    const lastFile = file ? this.noteKey(file.path) : this.settings.lastFile;
+    const bounds = (context.minimal ? context.normalBounds : null) ?? {
       x: win.screenX,
       y: win.screenY,
       width: win.outerWidth,
       height: win.outerHeight
     };
+    const previous = this.settings.bounds;
+    // Unload paths call this while the page is going away; skip needless rewrites.
+    if (lastFile === this.settings.lastFile && previous.x === bounds.x && previous.y === bounds.y
+      && previous.width === bounds.width && previous.height === bounds.height) return;
+    this.settings.lastFile = lastFile;
+    this.settings.bounds = bounds;
     void this.saveSettings();
   }
 }
@@ -3096,7 +3227,7 @@ class RayNotesSettingTab extends PluginSettingTab {
 
   private renderFontSizeSetting(setting: Setting): void {
     setting.settingEl.addClass("ray-notes-custom-font-size-setting");
-    setting.settingEl.hidden = !this.plugin.settings.customFontSizeEnabled;
+    setting.settingEl.toggle(this.plugin.settings.customFontSizeEnabled);
     setting.addExtraButton((button) => button
       .setIcon("rotate-ccw")
       .setTooltip("Reset to 14 px")
@@ -3130,7 +3261,7 @@ class RayNotesSettingTab extends PluginSettingTab {
   private setFontSizeSettingVisible(): void {
     const setting = this.containerEl.querySelector<HTMLElement>(".ray-notes-custom-font-size-setting");
     if (!setting) return;
-    setting.hidden = !this.plugin.settings.customFontSizeEnabled;
+    setting.toggle(this.plugin.settings.customFontSizeEnabled);
     const input = setting.querySelector<HTMLInputElement>("input");
     if (input) input.disabled = !this.plugin.settings.customFontSizeEnabled;
   }

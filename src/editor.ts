@@ -93,11 +93,6 @@ export function linePrefixEdit(line: string, cursorCh: number, prefix: string): 
   };
 }
 
-export function matchesAllSearchTerms(text: string, query: string): boolean {
-  const haystack = text.toLocaleLowerCase();
-  return query.trim().toLocaleLowerCase().split(/\s+/).every((term) => haystack.includes(term));
-}
-
 export function codeFenceOpeningLine(lines: string[], cursorLine: number): number | null {
   let opening: number | null = null;
   for (let line = 0; line <= cursorLine; line += 1) {

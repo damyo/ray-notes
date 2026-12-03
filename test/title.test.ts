@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
 import { EditorState } from "@codemirror/state";
 import {
   advancePosition,
@@ -10,7 +11,6 @@ import {
   imeFocusDelay,
   isImeInteractionPending,
   linePrefixEdit,
-  matchesAllSearchTerms,
   restoreUnexpectedTaskPrefix,
   toggleWrapEdit
 } from "../src/editor.ts";
@@ -150,6 +150,58 @@ test("records blockquote depth on the complete quote line", () => {
   assert.equal(className.includes("ray-notes-quote-after-list"), true);
 });
 
+test("a quote after blank lines below a list starts outside the list", () => {
+  const quoteClass = (doc: string): string => {
+    const state = EditorState.create({ doc, extensions: [rayNotesEditorDecorationsExtension] });
+    const last = state.doc.lines;
+    let className = "";
+    state.field(rayNotesEditorDecorationsExtension).between(0, state.doc.length, (from, _to, value) => {
+      const name = value.spec.attributes?.class;
+      if (state.doc.lineAt(from).number === last && typeof name === "string" && name.includes("quote-depth")) {
+        className = name;
+      }
+    });
+    return className;
+  };
+  assert.equal(quoteClass("- [x] done\n    - [ ] a\n\n\n> quote").includes("ray-notes-quote-after-list"), false);
+  assert.equal(quoteClass("- item\n\n> quote").includes("ray-notes-quote-after-list"), false);
+  assert.equal(quoteClass("- item\n\n  > quote").includes("ray-notes-quote-after-list"), true);
+  assert.equal(quoteClass("- item\n> quote").includes("ray-notes-quote-after-list"), true);
+});
+
+test("headings keep more space above than below in the editor", () => {
+  const css = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
+  assert.match(css, /\.cm-line\.HyperMD-header \{\n  padding-top: var\(--ray-heading-spacing-before\);\n  padding-bottom: var\(--ray-heading-spacing-after\);/);
+  assert.match(css, /\.HyperMD-header \+ \.cm-line:not\(\.HyperMD-header\) \{\n  --p-spacing-empty: 0px;/);
+  assert.match(css, /\.HyperMD-header \+ \.cm-line\.HyperMD-list-line \{\n  padding-top: var\(--ray-list-item-spacing\);/);
+  assert.match(css, /\.HyperMD-header:has\(\+ \.cm-line\.ray-notes-blank-line\) \{\n  padding-bottom: 0;/);
+  assert.match(css, /\.HyperMD-header \+ \.cm-line\.ray-notes-blank-line \{\n  line-height: var\(--ray-heading-spacing-after\);/);
+  for (let level = 1; level <= 6; level += 1) {
+    assert.match(css, new RegExp(`\\.HyperMD-header-${level} \\+ \\.cm-line\\.ray-notes-blank-line \\{\\n  font-size: var\\(--h${level}-size\\);`));
+  }
+});
+
+test("an indented quote inside a list keeps the same rule-to-text gap as other quotes", () => {
+  const css = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
+  const indent = css.match(/\.cm-line\.ray-notes-quote-after-list > :is\(\.cm-hmd-list-indent, \.cm-hmd-indent-in-quote\) \{[^}]*\}/)?.[0] ?? "";
+  assert.match(indent, /position: absolute;/, "the indentation takes no width in the line");
+  assert.match(indent, /transform: translateX\(calc\(-100% - 10px\)\);/, "it sits just left of the marker");
+  assert.doesNotMatch(indent, /overflow: hidden/, "the caret stays visible inside the indentation");
+  assert.match(css, /\.cm-line\.ray-notes-quote-after-list \{\n  padding-bottom: 0;/, "the rule is as tall as a quote outside a list");
+  const offsets = (doc: string): string => {
+    const state = EditorState.create({ doc, extensions: [rayNotesEditorDecorationsExtension] });
+    let style = "";
+    state.field(rayNotesEditorDecorationsExtension).between(0, state.doc.length, (from, _to, value) => {
+      const attribute = value.spec.attributes?.style;
+      if (state.doc.lineAt(from).number === state.doc.lines && typeof attribute === "string") style = attribute;
+    });
+    return style.match(/--ray-notes-quote-hidden-offset: [^;]+/)?.[0] ?? "";
+  };
+  assert.equal(offsets("- [ ] item\n  > quote"), offsets("> quote"));
+  assert.equal(offsets("- [ ] item\n  >quote"), offsets(">quote"));
+  assert.equal(offsets("- item\n> quote"), offsets("> quote"));
+});
+
 test("marks empty editor rows without styling whitespace-only rows", () => {
   const state = EditorState.create({
     doc: "First\n\n  \nSecond",
@@ -176,12 +228,6 @@ test("toggles blockquote and list prefixes instead of nesting them", () => {
   assert.deepEqual(linePrefixEdit("- [ ] Task", 10, "- [ ] "), {
     prefix: "", replaceEnd: 6, cursorCh: 4
   });
-});
-
-test("requires every Browse Notes search term", () => {
-  assert.equal(matchesAllSearchTerms("ChatGPT payment history", "chatgpt payment history"), true);
-  assert.equal(matchesAllSearchTerms("ChatGPT payment", "chatgpt payment history"), false);
-  assert.equal(matchesAllSearchTerms("ChatGPT 결제 내역", "chatgpt 결제 내역"), true);
 });
 
 test("finds the active code fence and callout header", () => {
@@ -347,4 +393,24 @@ test("limits background note reads without dropping items", async () => {
   });
   assert.equal(peak, 2);
   assert.deepEqual(completed.sort((a, b) => a - b), [1, 2, 3, 4, 5]);
+});
+
+test("a callout header stays visible when the caret leaves it", () => {
+  const css = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
+  const header = css.match(/\.HyperMD-callout \.cm-formatting-quote\.cm-hmd-callout \{[^}]*\}/)?.[0] ?? "";
+  assert.match(header, /display: inline;/);
+  assert.match(header, /width: auto;/);
+  assert.match(header, /font-size: inherit;/);
+  const hidden = css.indexOf(".cm-line.ray-notes-quote-depth:not(.cm-active)\n  .cm-formatting-quote {");
+  assert.ok(hidden >= 0 && hidden < css.indexOf(".HyperMD-callout .cm-formatting-quote.cm-hmd-callout {"),
+    "the header rule must follow the rule that hides inactive quote markers");
+});
+
+test("hidden quote markers keep the line's full height for vertical caret moves", () => {
+  const css = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
+  const hidden = css.match(/\.cm-line\.ray-notes-quote-depth:not\(\.cm-active\)\n  \.cm-formatting-quote \{[^}]*\}/)?.[0] ?? "";
+  assert.match(hidden, /width: 0;/);
+  assert.match(hidden, /vertical-align: top;/);
+  assert.match(hidden, /white-space: nowrap;/);
+  assert.doesNotMatch(hidden, /font-size: 0/, "a zero-size marker reports its line start on the baseline");
 });
