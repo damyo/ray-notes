@@ -33,14 +33,15 @@ import {
   toggleWrapEdit
 } from "./editor";
 import { rayNotesEditorExtension } from "./editor-extension";
-import { plainNotePreview, safeFileName, titleFromLines, withHeadingTitle } from "./title";
+import { fileNameFollowsTitle, plainNotePreview, safeFileName, titleFromLines } from "./title";
 import {
   anchoredWindowBounds,
   draggedWindowBounds,
   forEachConcurrent,
   formatOpenedAt,
   normalizeCustomFontSize,
-  pointInsideBounds,
+  chromePointerInside,
+  trafficLightPosition,
   relativeNotePath,
   shortcutAccelerator,
   shouldHideWindowOnEscape,
@@ -98,7 +99,6 @@ const DEFAULT_SETTINGS: RayNotesSettings = {
 const MIN_WINDOW_WIDTH = 396;
 const IS_MACOS = process.platform === "darwin";
 const IS_WINDOWS = process.platform === "win32";
-const TRAFFIC_LIGHT_POSITION = { x: 12, y: 23 } as const;
 const SUPPORT_URL = "https://ko-fi.com/damyo";
 
 type ElectronGlobalShortcut = {
@@ -222,6 +222,8 @@ interface RayNotesWindowContext {
   historyIndex: number;
   saveBoundsTimer: number | null;
   renameTimer: number | null;
+  /** The note shown and the title it had when opened or last renamed from. */
+  titleBaseline: { file: TFile; title: string } | null;
   titleEl: HTMLElement | null;
   alwaysOnTopButton: HTMLButtonElement | null;
   workspacePinButton: HTMLButtonElement | null;
@@ -633,10 +635,11 @@ export default class RayNotesPlugin extends Plugin {
   private restoreLegacyPopout = false;
   private redirectingFile = false;
   private mainWindowClosing = false;
+  private readonly trafficLightsShown = new WeakMap<ElectronWindow, boolean>();
+  private readonly trafficLightsVisibilitySet = new WeakSet<ElectronWindow>();
   private settingsSave = Promise.resolve();
   // Set when data.json exists but cannot be read, so defaults never overwrite it.
   private settingsUnreadable = false;
-  private readonly movingIntoFolder = new Set<string>();
   private lastWorkspaceRayNote = "";
 
   saveSettings(): Promise<void> {
@@ -733,6 +736,7 @@ export default class RayNotesPlugin extends Plugin {
       historyIndex: -1,
       saveBoundsTimer: null,
       renameTimer: null,
+      titleBaseline: null,
       titleEl: null,
       alwaysOnTopButton: null,
       workspacePinButton: null,
@@ -880,12 +884,6 @@ export default class RayNotesPlugin extends Plugin {
         }
         if (file instanceof TFile) {
           this.migrateNotePath(file.path, oldPath);
-          const movedIntoFolder = !oldPath.startsWith(`${this.settings.folder}/`)
-            && this.isInFolder(file);
-          if (movedIntoFolder) this.movingIntoFolder.add(file.path);
-          void this.prepareMovedNote(file, oldPath)
-            .catch((error) => console.warn("Ray Notes could not preserve the moved note title", error))
-            .finally(() => this.movingIntoFolder.delete(file.path));
         }
       })
     );
@@ -903,7 +901,7 @@ export default class RayNotesPlugin extends Plugin {
       this.app.workspace.on("editor-change", (editor, info) => {
         const context = Array.from(this.windows).find((candidate) => info === candidate.leaf.view);
         if (!context) return;
-        this.updateDerivedTitle(editor, context);
+        this.updateDerivedTitle(editor, context, true);
         this.updateMinimalPreview(context);
       })
     );
@@ -1031,6 +1029,7 @@ export default class RayNotesPlugin extends Plugin {
     overlayObserver.observe(doc.body, { childList: true, subtree: true });
     syncOverlayVisibility();
     let trafficLightPositionFrame = 0;
+    let resizingUntil = 0;
     let trafficLightPositionTimer = 0;
     const positionTrafficLights = (): void => {
       if (IS_MACOS && nativePopout) this.positionTrafficLights(nativePopout);
@@ -1053,6 +1052,13 @@ export default class RayNotesPlugin extends Plugin {
     nativePopout?.on("blur", repositionTrafficLights);
     nativePopout?.on("resize", repositionTrafficLights);
     nativePopout?.on("resized", repositionTrafficLights);
+    // While an edge is dragged the pointer sits on the window's border and drifts
+    // in and out of its bounds; the chrome keeps its state until the drag settles.
+    const markResizing = (): void => { resizingUntil = Date.now() + 400; };
+    const markResized = (): void => { resizingUntil = Date.now() + 150; };
+    nativePopout?.on("will-resize", markResizing);
+    nativePopout?.on("resize", markResizing);
+    nativePopout?.on("resized", markResized);
 
     const shortcutScope = new Scope(this.app.scope);
     let shortcutScopeActive = false;
@@ -1074,7 +1080,10 @@ export default class RayNotesPlugin extends Plugin {
     let trafficLightFrame = 0;
     let chromeActive: boolean | null = null;
     const updateChrome = (force = false): void => {
-      const active = this.isPointerInsideWindow(win, doc, context.nativePopout);
+      const active = this.isPointerInsideWindow(win, doc, context.nativePopout, {
+        shown: chromeActive,
+        resizing: Date.now() < resizingUntil
+      });
       if (!force && active === chromeActive) return;
       chromeActive = active;
       doc.body.toggleClass("ray-notes-chrome-active", active);
@@ -1286,6 +1295,9 @@ export default class RayNotesPlugin extends Plugin {
       nativePopout?.off("blur", repositionTrafficLights);
       nativePopout?.off("resize", repositionTrafficLights);
       nativePopout?.off("resized", repositionTrafficLights);
+      nativePopout?.off("will-resize", markResizing);
+      nativePopout?.off("resize", markResizing);
+      nativePopout?.off("resized", markResized);
       deactivateShortcutScope();
       this.captureBounds();
     });
@@ -1675,27 +1687,41 @@ export default class RayNotesPlugin extends Plugin {
   }
 
   private positionTrafficLights(nativeWindow: ElectronWindow, force = false): void {
+    const target = trafficLightPosition(this.trafficLightsShown.get(nativeWindow) ?? false);
     const current = nativeWindow.getWindowButtonPosition?.();
-    if (!force && current?.x === TRAFFIC_LIGHT_POSITION.x && current.y === TRAFFIC_LIGHT_POSITION.y) return;
-    nativeWindow.setWindowButtonPosition?.(TRAFFIC_LIGHT_POSITION);
+    if (!force && current?.x === target.x && current.y === target.y) return;
+    nativeWindow.setWindowButtonPosition?.(target);
   }
 
   private setTrafficLightsVisible(nativeWindow: ElectronWindow, visible: boolean): void {
-    this.positionTrafficLights(nativeWindow, true);
-    nativeWindow.setWindowButtonVisibility?.(visible);
+    // Showing hidden buttons makes macOS lay them out at the default corner until
+    // the next reposition, which flashes them in the wrong place. The buttons stay
+    // shown and move outside the window instead, which is a single redraw.
+    if (!this.trafficLightsVisibilitySet.has(nativeWindow)) {
+      this.trafficLightsShown.set(nativeWindow, false);
+      this.positionTrafficLights(nativeWindow, true);
+      nativeWindow.setWindowButtonVisibility?.(true);
+      this.trafficLightsVisibilitySet.add(nativeWindow);
+    }
+    if (this.trafficLightsShown.get(nativeWindow) === visible) {
+      this.positionTrafficLights(nativeWindow);
+      return;
+    }
+    this.trafficLightsShown.set(nativeWindow, visible);
     this.positionTrafficLights(nativeWindow, true);
   }
 
   private isPointerInsideWindow(
     win: Window,
     doc: Document,
-    nativeWindow = this.nativePopout
+    nativeWindow = this.nativePopout,
+    chrome: { shown: boolean | null; resizing: boolean } = { shown: null, resizing: false }
   ): boolean {
     const electron = (window as ElectronBridgeWindow).require?.("electron");
     const point = electron?.remote?.screen?.getCursorScreenPoint();
     const bounds = nativeWindow?.getBounds?.();
     if (!point || !bounds) return doc.documentElement.matches(":hover");
-    return pointInsideBounds(point, bounds);
+    return chromePointerInside({ point, bounds, ...chrome });
   }
 
   private createChrome(doc: Document): void {
@@ -2407,33 +2433,39 @@ export default class RayNotesPlugin extends Plugin {
 
   private updateDerivedTitle(
     editor: Editor,
-    context = this.activeWindow
+    context = this.activeWindow,
+    edited = false
   ): void {
     if (!context) return;
     const file = context.leaf.view instanceof MarkdownView ? context.leaf.view.file : null;
-    if (file && this.movingIntoFolder.has(file.path)) {
-      if (context.renameTimer !== null) context.popout.win.clearTimeout(context.renameTimer);
-      context.renameTimer = null;
-      if (context.titleEl) context.titleEl.textContent = file.basename;
+    const title = titleFromLines(editor.getValue().split("\n"));
+    const baseline = context.titleBaseline;
+    // Opening a note never renames it. A note written elsewhere may carry a file name
+    // that differs from its first line; it keeps that name, shown in the header, until
+    // the first line itself is edited.
+    if (!edited || !file || baseline?.file !== file) {
+      context.titleBaseline = file ? { file, title } : null;
+      if (context.titleEl) {
+        context.titleEl.textContent = file && !fileNameFollowsTitle(file.basename, title) ? file.basename : title;
+      }
       return;
     }
-    const title = titleFromLines(editor.getValue().split("\n"));
+    if (title === baseline.title) return;
+    baseline.title = title;
     if (context.titleEl) context.titleEl.textContent = title;
     if (context.renameTimer !== null) context.popout.win.clearTimeout(context.renameTimer);
     context.renameTimer = context.popout.win.setTimeout(() => {
       context.renameTimer = null;
-      void this.renameCurrentNote(title, context);
+      void this.renameNoteToTitle(file, title, context);
     }, 900);
   }
 
-  private async renameCurrentNote(
+  private async renameNoteToTitle(
+    file: TFile,
     title: string,
-    context = this.activeWindow
+    context: RayNotesWindowContext
   ): Promise<void> {
-    if (!context) return;
-    const view = context.leaf.view;
-    if (!(view instanceof MarkdownView) || !view.file || !this.isInFolder(view.file)) return;
-    const file = view.file;
+    if (!this.isInFolder(file) || !this.app.vault.getAbstractFileByPath(file.path)) return;
     const baseName = safeFileName(title);
     if (baseName === "Untitled" && /^Untitled(?: \d+)?$/.test(file.basename)) return;
     if (file.basename === baseName) return;
@@ -2460,8 +2492,9 @@ export default class RayNotesPlugin extends Plugin {
       this.settings.lastOpened[newKey] = this.settings.lastOpened[oldKey];
       delete this.settings.lastOpened[oldKey];
     }
-    if (context.primary) this.settings.lastFile = newKey;
-    if (context.primary || pinnedPathChanged) await this.saveSettings();
+    const lastFileChanged = context.primary && this.settings.lastFile === oldKey;
+    if (lastFileChanged) this.settings.lastFile = newKey;
+    if (lastFileChanged || pinnedPathChanged) await this.saveSettings();
   }
 
   updateGlobalShortcutRegistration(): boolean {
@@ -2909,14 +2942,6 @@ export default class RayNotesPlugin extends Plugin {
     } finally {
       this.redirectingFile = false;
     }
-  }
-
-  private async prepareMovedNote(file: TFile, oldPath: string): Promise<void> {
-    const folderPrefix = `${this.settings.folder}/`;
-    if (oldPath.startsWith(folderPrefix) || !file.path.startsWith(folderPrefix)) return;
-    const content = await this.app.vault.read(file);
-    const updated = withHeadingTitle(content, file.basename);
-    if (updated !== content) await this.app.vault.modify(file, updated);
   }
 
   private migrateNotePath(newPath: string, oldPath: string): void {

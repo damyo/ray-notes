@@ -8,6 +8,16 @@ function indentColumns(value: string): number {
   return value.replace(/\t/g, "    ").length;
 }
 
+const imageEmbed = /!\[\[[^\]]+\.(?:avif|bmp|gif|jpe?g|png|svg|webp)(?:\|[^\]]*)?\]\]|!\[[^\]]*\]\([^)]+\)/gi;
+
+export function imageWithText(text: string): boolean {
+  const withoutImages = text.replace(imageEmbed, "");
+  if (withoutImages === text) return false;
+  const rest = withoutImages
+    .replace(/^\s*(?:>\s*)*(?:[-+*]|\d+[.)])?\s*(?:\[[^\]]\]\s*)?/, "");
+  return rest.trim() !== "";
+}
+
 export function editorDecorations(state: EditorState): DecorationSet {
   const builder = new RangeSetBuilder<Decoration>();
   let activeList: { contentIndent: number; nesting: number; contentFrom: number; completed: boolean } | null = null;
@@ -34,6 +44,23 @@ export function editorDecorations(state: EditorState): DecorationSet {
     const lazyQuote = !quote && continuedQuote !== null
       && line.text.trim() !== "" && !marker && !startsBlock;
 
+    // Lets CSS hand a heading's bottom spacing to the blank line below it without :has().
+    if (number < state.doc.lines && state.doc.line(number + 1).text === ""
+      && /^ {0,3}(?:>\s*)*#{1,6}(?:\s|$)/.test(line.text)) {
+      builder.add(line.from, line.from, Decoration.line({
+        attributes: { class: "ray-notes-heading-before-blank" }
+      }));
+    }
+
+    // An image written in the middle of a line breaks it into rows; mark the line so
+    // CSS can keep the surrounding text from touching the image.
+    if (imageWithText(line.text)) {
+      builder.add(line.from, line.from, Decoration.line({
+        attributes: { class: "ray-notes-image-with-text" }
+      }));
+    }
+
+    const previousQuoteDepth = continuedQuote?.depth ?? 0;
     if (quote) {
       // Like Obsidian's reader, an unindented quote stays in the item only as a lazy
       // continuation; after a blank line it needs the item's content indentation.
@@ -59,7 +86,7 @@ export function editorDecorations(state: EditorState): DecorationSet {
         : 0;
       builder.add(line.from, line.from, Decoration.line({
         attributes: {
-          class: `ray-notes-quote-depth${continuedQuote.afterList ? " ray-notes-quote-after-list" : ""}${lazyQuote ? " ray-notes-quote-lazy" : ""}`,
+          class: `ray-notes-quote-depth${continuedQuote.afterList ? " ray-notes-quote-after-list" : ""}${lazyQuote ? " ray-notes-quote-lazy" : ""}${previousQuoteDepth > 0 && depth > previousQuoteDepth ? " ray-notes-quote-nest-start" : ""}`,
           style: [
             `--ray-notes-quote-depth: ${depth}`,
             `--ray-notes-quote-list-indent: ${continuedQuote.listIndent}em`,
@@ -67,7 +94,12 @@ export function editorDecorations(state: EditorState): DecorationSet {
             `--ray-notes-quote-active-offset: ${activeOffset}px`,
             `--ray-notes-quote-marker-offset: ${markerOffset}px`,
             `--ray-notes-quote-whitespace-offset: ${whitespaceOffset}px`,
-            `--ray-notes-quote-hidden-offset: -${markerOffset + whitespaceOffset}px`
+            `--ray-notes-quote-hidden-offset: -${markerOffset + whitespaceOffset}px`,
+            // Spaces before the first marker stay visible on the active line.
+            `--ray-notes-quote-leading-offset: -${quote && !continuedQuote.afterList ? indentColumns(quote[1]) * 3.5 : 0}px`,
+            // Inside a list only the first marker keeps its following space on the active line.
+            `--ray-notes-quote-list-active-offset: -${quote && continuedQuote.afterList
+              ? indentColumns(quote[2].slice(1).match(/^\s*/)?.[0] ?? "") * 3.5 : 0}px`
           ].join("; ")
         }
       }));
@@ -352,7 +384,101 @@ export class ListContinuationAlignment {
   }
 }
 
+const quoteIndentRefresh = StateEffect.define<null>();
+const quoteIndentValue = "var(--ray-notes-quote-indent)";
+const quoteIndentLine = Decoration.line({ attributes: { style: `text-indent: ${quoteIndentValue} !important` } });
+
+/** Quote lines whose hanging indent Ray Notes styling takes over from Obsidian. */
+export function quoteIndentDecorations(state: EditorState): DecorationSet {
+  const builder = new RangeSetBuilder<Decoration>();
+  const decorations = state.field(rayNotesEditorDecorationsExtension, false);
+  decorations?.between(0, state.doc.length, (from, _to, value) => {
+    const name = (value.spec as { attributes?: Record<string, string> }).attributes?.class;
+    if (typeof name === "string" && name.split(" ").includes("ray-notes-quote-depth")) {
+      builder.add(from, from, quoteIndentLine);
+    }
+  });
+  return builder.finish();
+}
+
+// Obsidian writes its hanging indent into the line's inline style, both as a line
+// decoration and, while re-measuring an edited line, directly on the element. The quote
+// indent is set here rather than in styles.css: as an important line decoration, and put
+// back before paint whenever a direct write replaces it. Other windows keep Obsidian's own.
+class QuoteIndent {
+  decorations: DecorationSet = Decoration.none;
+  private enabled = false;
+  private observer: MutationObserver | null = null;
+  private lineObserver: MutationObserver | null = null;
+  private observedDocument: Document | null = null;
+  private readonly view: EditorView;
+
+  constructor(view: EditorView) {
+    this.view = view;
+    this.observe();
+    this.refresh();
+  }
+
+  update(update: ViewUpdate): void {
+    this.observe();
+    if (update.docChanged || this.isEnabled() !== this.enabled
+      || update.transactions.some(transaction => transaction.effects.some(effect => effect.is(quoteIndentRefresh)))) {
+      this.refresh();
+    }
+  }
+
+  destroy(): void {
+    this.observer?.disconnect();
+    this.observer = null;
+    this.lineObserver?.disconnect();
+    this.lineObserver = null;
+    this.observedDocument = null;
+  }
+
+  private isEnabled(): boolean {
+    return this.view.dom.ownerDocument.body.matches(".ray-notes-window.ray-notes-raycast-style");
+  }
+
+  private restoreLineIndent(records: MutationRecord[]): void {
+    if (!this.enabled) return;
+    for (const record of records) {
+      const line = record.target as HTMLElement;
+      if (line.parentElement !== this.view.contentDOM || !line.classList.contains("ray-notes-quote-depth")) continue;
+      // Obsidian only watches text and child nodes, so this write does not make it measure again.
+      if (line.style.getPropertyPriority("text-indent") !== "important") {
+        line.style.setProperty("text-indent", quoteIndentValue, "important");
+      }
+    }
+  }
+
+  private refresh(): void {
+    this.enabled = this.isEnabled();
+    this.decorations = this.enabled ? quoteIndentDecorations(this.view.state) : Decoration.none;
+  }
+
+  private observe(): void {
+    const doc = this.view.dom.ownerDocument;
+    if (doc === this.observedDocument) return;
+    this.observer?.disconnect();
+    this.observedDocument = doc;
+    const Observer = doc.defaultView?.MutationObserver;
+    if (!Observer) return;
+    this.observer = new Observer(() => {
+      if (this.isEnabled() === this.enabled) return;
+      // CodeMirror forbids dispatching from inside its own update cycle.
+      queueMicrotask(() => {
+        if (this.observedDocument === doc) this.view.dispatch({ effects: quoteIndentRefresh.of(null) });
+      });
+    });
+    this.observer.observe(doc.body, { attributes: true, attributeFilter: ["class"] });
+    this.lineObserver?.disconnect();
+    this.lineObserver = new Observer(records => this.restoreLineIndent(records));
+    this.lineObserver.observe(this.view.contentDOM, { attributes: true, attributeFilter: ["style"], subtree: true });
+  }
+}
+
 export const rayNotesEditorExtension = [
+  ViewPlugin.fromClass(QuoteIndent, { decorations: plugin => plugin.decorations }),
   rayNotesEditorDecorationsExtension,
   listAlignmentOffsets,
   ViewPlugin.fromClass(ListContinuationAlignment),

@@ -37,6 +37,28 @@ export function pointInsideBounds(
     && point.y < bounds.y + bounds.height + margin;
 }
 
+export const TRAFFIC_LIGHT_POSITION = { x: 12, y: 23 } as const;
+
+/** Where the macOS window buttons sit: in place, or past the window's left edge. */
+export function trafficLightPosition(shown: boolean): { x: number; y: number } {
+  return shown ? TRAFFIC_LIGHT_POSITION : { x: -100, y: TRAFFIC_LIGHT_POSITION.y };
+}
+
+/**
+ * Whether the pointer counts as inside for the window chrome. Once shown, the
+ * chrome stays until the pointer is clearly outside, and it never changes while
+ * the window is being resized, when the pointer rides the window's edge.
+ */
+export function chromePointerInside(input: {
+  point: { x: number; y: number };
+  bounds: ScreenBounds;
+  shown: boolean | null;
+  resizing: boolean;
+}): boolean {
+  if (input.resizing && input.shown !== null) return input.shown;
+  return pointInsideBounds(input.point, input.bounds, input.shown ? 8 : 0);
+}
+
 export function draggedWindowBounds(
   bounds: ScreenBounds,
   start: { x: number; y: number },

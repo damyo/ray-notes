@@ -48,13 +48,11 @@ export function safeFileName(title: string): string {
   return title.replace(/[\\/:*?"<>|#[\]^]/g, "").replace(/\s+/g, " ").trim().slice(0, 120) || "Untitled";
 }
 
-export function withHeadingTitle(content: string, title: string): string {
-  const frontmatter = content.match(/^---\n[\s\S]*?\n---(?:\n|$)/)?.[0] ?? "";
-  const body = content.slice(frontmatter.length);
-  const firstLine = body.split("\n").find((line) => line.trim()) ?? "";
-  if (/^\s*#\s+\S/.test(firstLine)) return content;
-  const separator = frontmatter && !frontmatter.endsWith("\n") ? "\n" : "";
-  return `${frontmatter}${separator}# ${title}\n\n${body.replace(/^\n+/, "")}`;
+/** Whether a note's file name already tracks its title (allowing a " 2" style suffix). */
+export function fileNameFollowsTitle(baseName: string, title: string): boolean {
+  const safe = safeFileName(title);
+  if (baseName === safe) return true;
+  return baseName.startsWith(`${safe} `) && /^\d+$/.test(baseName.slice(safe.length + 1));
 }
 
 export function plainNotePreview(content: string): { title: string; body: string } {

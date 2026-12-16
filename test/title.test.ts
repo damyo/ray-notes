@@ -14,21 +14,23 @@ import {
   restoreUnexpectedTaskPrefix,
   toggleWrapEdit
 } from "../src/editor.ts";
-import { plainNotePreview, safeFileName, titleFromFirstLine, titleFromLines, withHeadingTitle } from "../src/title.ts";
+import { plainNotePreview, safeFileName, titleFromFirstLine, titleFromLines, fileNameFollowsTitle } from "../src/title.ts";
 import {
   anchoredWindowBounds,
   draggedWindowBounds,
   forEachConcurrent,
   formatOpenedAt,
   normalizeCustomFontSize,
+  chromePointerInside,
   pointInsideBounds,
+  trafficLightPosition,
   relativeNotePath,
   shortcutAccelerator,
   shouldHideWindowOnEscape,
   sortNotePaths,
   usesNewWindowModifier
 } from "../src/window.ts";
-import { rayNotesEditorDecorationsExtension } from "../src/editor-extension.ts";
+import { editorDecorations, imageWithText, rayNotesEditorDecorationsExtension } from "../src/editor-extension.ts";
 
 test("keeps a valid custom font size and falls back to 14px", () => {
   assert.equal(normalizeCustomFontSize(18), 18);
@@ -68,14 +70,13 @@ test("ignores image embeds when deriving the note title", () => {
   assert.equal(titleFromFirstLine("![[Pasted image.png]] Caption"), "Caption");
 });
 
-test("preserves a moved note title as an H1 after frontmatter", () => {
-  assert.equal(withHeadingTitle("Body", "Existing title"), "# Existing title\n\nBody");
-  assert.equal(
-    withHeadingTitle("---\ntags: [test]\n---\nBody", "Existing title"),
-    "---\ntags: [test]\n---\n# Existing title\n\nBody"
-  );
-  assert.equal(withHeadingTitle("# Existing\n\nBody", "Ignored"), "# Existing\n\nBody");
-  assert.equal(withHeadingTitle("Body\n\n# Later", "Existing title"), "# Existing title\n\nBody\n\n# Later");
+test("a file name tracks the title only when it already matches it", () => {
+  assert.equal(fileNameFollowsTitle("Meeting notes", "Meeting notes"), true);
+  assert.equal(fileNameFollowsTitle("Meeting notes 2", "Meeting notes"), true);
+  assert.equal(fileNameFollowsTitle("Q3 plan", "Q3 plan: draft"), false, "unsafe characters are dropped first");
+  assert.equal(fileNameFollowsTitle("Q3 plan draft", "Q3 plan: draft"), true);
+  assert.equal(fileNameFollowsTitle("2024-01-05", "Weekly review"), false, "a note moved in keeps its own name");
+  assert.equal(fileNameFollowsTitle("Meeting notes v2", "Meeting notes"), false);
 });
 
 test("builds a plain compact preview without Markdown markers", () => {
@@ -131,10 +132,10 @@ test("records blockquote depth on the complete quote line", () => {
     }
   });
   assert.deepEqual(depths, [
-    "--ray-notes-quote-depth: 1; --ray-notes-quote-offset: 0px; --ray-notes-quote-active-offset: 0px; --ray-notes-quote-marker-offset: 0px; --ray-notes-quote-whitespace-offset: 3.5px; --ray-notes-quote-hidden-offset: -3.5px",
-    "--ray-notes-quote-depth: 2; --ray-notes-quote-offset: 14.5px; --ray-notes-quote-active-offset: 0px; --ray-notes-quote-marker-offset: 9px; --ray-notes-quote-whitespace-offset: 3.5px; --ray-notes-quote-hidden-offset: -12.5px",
-    "--ray-notes-quote-depth: 1; --ray-notes-quote-offset: 0px; --ray-notes-quote-active-offset: 0px; --ray-notes-quote-marker-offset: 0px; --ray-notes-quote-whitespace-offset: 10.5px; --ray-notes-quote-hidden-offset: -10.5px",
-    "--ray-notes-quote-depth: 1; --ray-notes-quote-offset: 0px; --ray-notes-quote-active-offset: 0px; --ray-notes-quote-marker-offset: 0px; --ray-notes-quote-whitespace-offset: 17.5px; --ray-notes-quote-hidden-offset: -17.5px"
+    "--ray-notes-quote-depth: 1; --ray-notes-quote-offset: 0px; --ray-notes-quote-active-offset: 0px; --ray-notes-quote-marker-offset: 0px; --ray-notes-quote-whitespace-offset: 3.5px; --ray-notes-quote-hidden-offset: -3.5px; --ray-notes-quote-leading-offset: -0px; --ray-notes-quote-list-active-offset: -0px",
+    "--ray-notes-quote-depth: 2; --ray-notes-quote-offset: 14.5px; --ray-notes-quote-active-offset: 0px; --ray-notes-quote-marker-offset: 9px; --ray-notes-quote-whitespace-offset: 3.5px; --ray-notes-quote-hidden-offset: -12.5px; --ray-notes-quote-leading-offset: -0px; --ray-notes-quote-list-active-offset: -0px",
+    "--ray-notes-quote-depth: 1; --ray-notes-quote-offset: 0px; --ray-notes-quote-active-offset: 0px; --ray-notes-quote-marker-offset: 0px; --ray-notes-quote-whitespace-offset: 10.5px; --ray-notes-quote-hidden-offset: -10.5px; --ray-notes-quote-leading-offset: -7px; --ray-notes-quote-list-active-offset: -0px",
+    "--ray-notes-quote-depth: 1; --ray-notes-quote-offset: 0px; --ray-notes-quote-active-offset: 0px; --ray-notes-quote-marker-offset: 0px; --ray-notes-quote-whitespace-offset: 17.5px; --ray-notes-quote-hidden-offset: -17.5px; --ray-notes-quote-leading-offset: -14px; --ray-notes-quote-list-active-offset: -0px"
   ]);
 
   const afterList = EditorState.create({
@@ -174,11 +175,14 @@ test("headings keep more space above than below in the editor", () => {
   assert.match(css, /\.cm-line\.HyperMD-header \{\n  padding-top: var\(--ray-heading-spacing-before\);\n  padding-bottom: var\(--ray-heading-spacing-after\);/);
   assert.match(css, /\.HyperMD-header \+ \.cm-line:not\(\.HyperMD-header\) \{\n  --p-spacing-empty: 0px;/);
   assert.match(css, /\.HyperMD-header \+ \.cm-line\.HyperMD-list-line \{\n  padding-top: var\(--ray-list-item-spacing\);/);
-  assert.match(css, /\.HyperMD-header:has\(\+ \.cm-line\.ray-notes-blank-line\) \{\n  padding-bottom: 0;/);
-  assert.match(css, /\.HyperMD-header \+ \.cm-line\.ray-notes-blank-line \{\n  line-height: var\(--ray-heading-spacing-after\);/);
+  assert.match(css, /\.HyperMD-header\.ray-notes-heading-before-blank \{\n  padding-bottom: 0;/);
+  assert.match(css, /\.HyperMD-header \+ \.cm-line\.ray-notes-blank-line \{\n  line-height: calc\(var\(--ray-notes-blank-heading-size\) \* var\(--ray-heading-spacing-after-ratio\)\);/);
+  assert.match(css, /--ray-heading-spacing-after: calc\(var\(--ray-heading-spacing-after-ratio\) \* 1em\);/);
   for (let level = 1; level <= 6; level += 1) {
-    assert.match(css, new RegExp(`\\.HyperMD-header-${level} \\+ \\.cm-line\\.ray-notes-blank-line \\{\\n  font-size: var\\(--h${level}-size\\);`));
+    assert.match(css, new RegExp(`\\.HyperMD-header-${level} \\+ \\.cm-line\\.ray-notes-blank-line \\{\\n  --ray-notes-blank-heading-size: var\\(--h${level}-size\\);`));
   }
+  // The caret on the blank line under a heading is drawn at the line's text size.
+  assert.doesNotMatch(css, /\+ \.cm-line\.ray-notes-blank-line \{\n  font-size:/);
 });
 
 test("an indented quote inside a list keeps the same rule-to-text gap as other quotes", () => {
@@ -214,6 +218,72 @@ test("marks empty editor rows without styling whitespace-only rows", () => {
     }
   });
   assert.deepEqual(decoratedLines, [2]);
+});
+
+test("marks where a quote nests deeper so its own rule can start below the text above", () => {
+  const state = EditorState.create({
+    doc: "> one\n>> two\n>> two more\n> back\n>> again\n\n>> fresh",
+    extensions: [rayNotesEditorDecorationsExtension]
+  });
+  const lines: number[] = [];
+  state.field(rayNotesEditorDecorationsExtension).between(0, state.doc.length, (from, _to, value) => {
+    const name = value.spec.attributes?.class;
+    if (typeof name === "string" && name.includes("ray-notes-quote-nest-start")) lines.push(state.doc.lineAt(from).number);
+  });
+  assert.deepEqual(lines, [2, 5]);
+  const css = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
+  assert.match(css, /\.ray-notes-quote-nest-start \{\n  padding-top: var\(--ray-notes-quote-nest-gap\);/, "real space above the nested quote");
+  assert.match(css, /blockquote > blockquote:not\(:first-child\) \{\n  margin-block-start: var\(--ray-notes-quote-nest-gap\);/, "the same space in reading view");
+});
+
+test("the active quote line pulls its first row back only by spaces before the marker", () => {
+  const css = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
+  assert.match(css, /\.cm-line\.ray-notes-quote-depth\.cm-active:not\(\.ray-notes-quote-after-list\) \{\n  --ray-notes-quote-indent: var\(--ray-notes-quote-leading-offset\);/);
+  const leading = (doc: string): string => {
+    const state = EditorState.create({ doc, extensions: [rayNotesEditorDecorationsExtension] });
+    let style = "";
+    state.field(rayNotesEditorDecorationsExtension).between(0, state.doc.length, (from, _to, value) => {
+      const attribute = value.spec.attributes?.style;
+      if (state.doc.lineAt(from).number === state.doc.lines && typeof attribute === "string") style = attribute;
+    });
+    return style.match(/--ray-notes-quote-leading-offset: [^;]+/)?.[0] ?? "";
+  };
+  assert.equal(leading(">> quote"), "--ray-notes-quote-leading-offset: -0px");
+  assert.equal(leading("  > quote"), "--ray-notes-quote-leading-offset: -7px");
+  assert.equal(leading("- item\n  > quote"), "--ray-notes-quote-leading-offset: -0px");
+});
+
+test("quote rows line up in every caret state and fold arrows stay left of the rule", () => {
+  const css = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
+  assert.match(css, /\.cm-line\.ray-notes-quote-depth:not\(\.cm-active\) \{[^}]*--ray-notes-quote-indent: var\(--ray-notes-quote-leading-offset\);/, "hidden markers pull back only leading spaces");
+  assert.match(css, /\.cm-line\.ray-notes-quote-depth \.cm-blockquote-border \{\n  display: inline-block;\n  width: 0;/, "nested placeholders take no width");
+  assert.match(css, /\.ray-notes-quote-after-list\.cm-active \.cm-formatting-quote ~ \.cm-formatting-quote \{\n  display: inline-block;\n  width: 0;/, "deeper markers in a list hang too");
+  assert.match(css, /\.cm-line\.ray-notes-quote-depth \.cm-fold-indicator \.collapse-indicator \{\n  inset-inline-end: calc\(var\(--ray-notes-quote-padding\) \+ var\(--ray-notes-quote-indent\) \+ 11px\);/);
+  const listOffset = (doc: string): string => {
+    const state = EditorState.create({ doc, extensions: [rayNotesEditorDecorationsExtension] });
+    let style = "";
+    state.field(rayNotesEditorDecorationsExtension).between(0, state.doc.length, (from, _to, value) => {
+      const attribute = value.spec.attributes?.style;
+      if (state.doc.lineAt(from).number === state.doc.lines && typeof attribute === "string") style = attribute;
+    });
+    return style.match(/--ray-notes-quote-list-active-offset: [^;]+/)?.[0] ?? "";
+  };
+  assert.equal(listOffset("- item\n  > quote"), "--ray-notes-quote-list-active-offset: -3.5px");
+  assert.equal(listOffset("- item\n  >> quote"), "--ray-notes-quote-list-active-offset: -0px");
+  assert.equal(listOffset("- item\n  > > quote"), "--ray-notes-quote-list-active-offset: -3.5px");
+});
+
+test("marks headings followed by an empty row so CSS needs no :has()", () => {
+  const marked = (doc: string): number[] => {
+    const state = EditorState.create({ doc, extensions: [rayNotesEditorDecorationsExtension] });
+    const lines: number[] = [];
+    state.field(rayNotesEditorDecorationsExtension).between(0, state.doc.length, (from, _to, value) => {
+      if (value.spec.attributes?.class === "ray-notes-heading-before-blank") lines.push(state.doc.lineAt(from).number);
+    });
+    return lines;
+  };
+  assert.deepEqual(marked("# Title\n\nText\n### Sub\nText\n## Last"), [1]);
+  assert.deepEqual(marked("> ## Quoted\n\n#tag\n\n```\n# code\n\n```"), [1]);
 });
 
 test("inserts and replaces heading levels without losing the cursor", () => {
@@ -413,4 +483,53 @@ test("hidden quote markers keep the line's full height for vertical caret moves"
   assert.match(hidden, /vertical-align: top;/);
   assert.match(hidden, /white-space: nowrap;/);
   assert.doesNotMatch(hidden, /font-size: 0/, "a zero-size marker reports its line start on the baseline");
+});
+
+test("a hidden list quote marker does not widen the line and lazy rules line up", () => {
+  const css = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
+  const marker = css.match(/\.cm-line\.ray-notes-quote-after-list \.ray-notes-quote-marker \{[^}]*\}/)?.[0] ?? "";
+  assert.match(marker, /overflow: hidden;/);
+  assert.match(marker, /vertical-align: top;/, "a clipped inline-block sits on its bottom edge and adds height");
+  const lazy = css.match(/\.cm-line\.HyperMD-quote-lazy::before \{[^}]*\}/)?.[0] ?? "";
+  assert.match(lazy, /transform: none;/);
+  const lazyList = css.match(/\.cm-line\.HyperMD-quote-lazy\.HyperMD-list-line:not\(\.ray-notes-quote-depth\) \{[^}]*\}/)?.[0] ?? "";
+  assert.match(lazyList, /animation: none;/, "Obsidian's own hanging indent places the bullet");
+  assert.match(lazyList, /border-inline-start-width: calc\(16px \+ var\(--ray-notes-lazy-list-gap\)\);/);
+  assert.match(css, /HyperMD-list-line:not\(\.ray-notes-quote-depth\)::before \{\n  transform: translateX\(calc\(-1 \* var\(--ray-notes-lazy-list-gap\)\)\);/);
+});
+
+test("window buttons hide outside the window instead of toggling visibility", () => {
+  assert.deepEqual(trafficLightPosition(true), { x: 12, y: 23 });
+  assert.ok(trafficLightPosition(false).x < -60, "all three buttons sit left of the window");
+  assert.equal(trafficLightPosition(false).y, 23);
+});
+
+test("window chrome holds its state while the window is resized", () => {
+  const bounds = { x: 100, y: 100, width: 600, height: 600 };
+  const edge = { x: 702, y: 300 };
+  assert.equal(chromePointerInside({ point: edge, bounds, shown: true, resizing: true }), true);
+  assert.equal(chromePointerInside({ point: { x: 300, y: 300 }, bounds, shown: false, resizing: true }), false);
+  assert.equal(chromePointerInside({ point: edge, bounds, shown: true, resizing: false }), true, "shown chrome tolerates the border");
+  assert.equal(chromePointerInside({ point: edge, bounds, shown: false, resizing: false }), false);
+  assert.equal(chromePointerInside({ point: { x: 720, y: 300 }, bounds, shown: true, resizing: false }), false);
+  assert.equal(chromePointerInside({ point: { x: 300, y: 300 }, bounds, shown: null, resizing: true }), true);
+});
+
+test("text written on an image's line keeps a gap from the image", () => {
+  assert.equal(imageWithText("- [ ] Colors ![[Pasted image 1.png]]Is this a caption?"), true);
+  assert.equal(imageWithText("![[Pasted image 1.png]] after"), true);
+  assert.equal(imageWithText("before ![shot](assets/a.jpg)"), true);
+  assert.equal(imageWithText("![[Pasted image 1.png]]"), false);
+  assert.equal(imageWithText("- [ ] ![[Pasted image 1.png|300]]  "), false);
+  assert.equal(imageWithText("> ![[diagram.svg]]"), false);
+  assert.equal(imageWithText("See [[Note]] and ![[Other note]]"), false, "a note embed is not an image");
+  const classes = editorDecorations(EditorState.create({ doc: "Intro ![[a.png]] text\n![[b.png]]" }));
+  const marked: number[] = [];
+  classes.between(0, 100, (from, _to, deco) => {
+    const attrs = (deco.spec as { attributes?: Record<string, string> }).attributes;
+    if (attrs?.class?.includes("ray-notes-image-with-text")) marked.push(from);
+  });
+  assert.deepEqual(marked, [0]);
+  const css = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
+  assert.match(css, /\.cm-line\.ray-notes-image-with-text \.internal-embed\.image-embed \{\n  margin-block: var\(--ray-notes-image-text-gap\);/);
 });
